@@ -1,89 +1,24 @@
-import { GoogleGenAI, type Content, type Part } from "@google/genai";
+import { GoogleGenAI, type Interactions } from "@google/genai";
 import { pipelineTools } from "./tools/definitions.js";
-import { toolWebSearch, toolScrapeUrl } from "./tools/webSearch.js";
-import { toolReadMemory, toolUpdateMemory } from "./tools/memory.js";
-import { toolGetPastConversations } from "./tools/pastConversations.js";
+import { toolWebScrap, toolWebSearch, type WebSearchResult } from "./tools/webSearch.js";
+import { toolGetPastConversation } from "./tools/pastConversations.js";
 import { systemPrompt } from "./prompts/system.js";
-import type { WebSearchResult } from "../services/firecrawlService.js";
+
+const MODEL = "gemini-3.5-flash-lite";
+const MAX_TOOL_ROUNDS = 10;
 
 const ai = new GoogleGenAI();
-const MODEL = "gemini-3.5-flash-lite";
-
-/* ── Types ────────────────────────────────────────────────────────────────── */
 
 export interface PipelineCallbacks {
-  /** Called each time a tool is about to execute. */
-  onToolCall?: (name: string, args: Record<string, unknown>) => void;
-  /** Called with web search results so the controller can emit a `sources` SSE event. */
+  onToolCall?: (name: string) => void;
   onSources?: (sources: WebSearchResult[]) => void;
 }
 
 export interface PipelineResult {
-  /** Final streaming response generator. */
-  stream: AsyncGenerator<import("@google/genai").GenerateContentResponse>;
-  /** All web sources collected across all tool calls. */
+  stream: AsyncGenerator<Interactions.InteractionSSEEvent>;
   sources: WebSearchResult[];
 }
 
-/* ── Tool dispatcher ─────────────────────────────────────────────────────── */
-
-async function dispatchTool(
-  name: string,
-  args: Record<string, unknown>,
-  userId: string,
-  collectedSources: WebSearchResult[],
-  callbacks: PipelineCallbacks
-): Promise<Record<string, unknown>> {
-  callbacks.onToolCall?.(name, args);
-
-  switch (name) {
-    case "generate_search_queries": {
-      const queries = (args.queries as string[]) ?? [];
-      return { queries };
-    }
-
-    case "web_search": {
-      const results = await toolWebSearch(args.query as string);
-      collectedSources.push(...results);
-      callbacks.onSources?.(results);
-      return { results };
-    }
-
-    case "scrape_url": {
-      const content = await toolScrapeUrl(args.url as string);
-      return { url: args.url, content };
-    }
-
-    case "read_memory": {
-      const memory = await toolReadMemory(userId);
-      return { memory: memory || "No memory stored yet." };
-    }
-
-    case "update_memory": {
-      await toolUpdateMemory(userId, args.memory as string);
-      return { success: true };
-    }
-
-    case "get_past_conversations": {
-      const history = await toolGetPastConversations(userId, args.date as string);
-      return { history };
-    }
-
-    default:
-      return { error: `Unknown tool: ${name}` };
-  }
-}
-
-/* ── Agentic pipeline ────────────────────────────────────────────────────── */
-
-/**
- * Run the full agentic pipeline for a user message.
- *
- * Loop:
- *  1. Send conversation to LLM with tools.
- *  2. If the model calls tools → execute all in parallel, append results, repeat.
- *  3. If the model returns text → stream it back.
- */
 export const runPipeline = async (
   message: string,
   userId: string,
@@ -91,72 +26,199 @@ export const runPipeline = async (
 ): Promise<PipelineResult> => {
   const collectedSources: WebSearchResult[] = [];
 
-  const contents: Content[] = [{ role: "user", parts: [{ text: message }] }];
+  // Parse function arguments safely
+  const parseArgs = (value: any) => {
+    if (typeof value === "string") {
+      try {
+        return JSON.parse(value);
+      } catch {
+        return {};
+      }
+    }
 
-  // Tool-calling loop — capped at 10 iterations
-  for (let iteration = 0; iteration < 10; iteration++) {
-    const response = await ai.models.generateContent({
-      model: MODEL,
-      systemInstruction: systemPrompt,
-      tools: pipelineTools,
-      contents,
-    });
+    return value && typeof value === "object" ? value : {};
+  };
 
-    console.log("first reponse", response);
+  // Execute the requested tool
+  const executeTool = async (call: any) => {
+    const args = parseArgs(call.arguments);
 
-    const functionCalls = response.functionCalls;
+    callbacks.onToolCall?.(call.name);
 
-    // ── Function call turn ────────────────────────────────────────────────
-    if (functionCalls && functionCalls.length > 0) {
-      // Append the model's response turn (contains the function calls)
-      const modelParts: Part[] = functionCalls.map((fc) => ({
-        functionCall: fc,
-      }));
-      contents.push({ role: "model", parts: modelParts });
+    try {
+      let result: any;
 
-      // Execute all function calls in parallel
-      const toolResultParts: Part[] = await Promise.all(
-        functionCalls.map(async (fc) => {
-          const result = await dispatchTool(
-            fc.name ?? "",
-            (fc.args ?? {}) as Record<string, unknown>,
-            userId,
-            collectedSources,
-            callbacks
-          );
-          return {
-            functionResponse: {
-              name: fc.name,
-              response: result,
+      switch (call.name) {
+        case "web_search": {
+          result = await toolWebSearch(args.query);
+
+          // Collect search results for frontend citations
+          const searchResults = Array.isArray(result) ? result : (result?.results ?? []);
+
+          collectedSources.push(...searchResults);
+
+          callbacks.onSources?.(searchResults);
+
+          break;
+        }
+
+        case "web_scrap": {
+          result = await toolWebScrap(args.url);
+          break;
+        }
+
+        case "get_past_conversation": {
+          result = await toolGetPastConversation(userId, args.date);
+          break;
+        }
+
+        default:
+          throw new Error(`Unknown tool: ${call.name}`);
+      }
+
+      return {
+        type: "function_result" as const,
+        name: call.name,
+        call_id: call.id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(result ?? null),
             },
-          } satisfies Part;
+          ],
+        },
+      };
+    } catch (error: any) {
+      console.error(`Tool execution failed: ${call.name}`, error);
+
+      // Return the error to the LLM so it can recover
+      return {
+        type: "function_result" as const,
+        name: call.name,
+        call_id: call.id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                error: error.message || "Tool execution failed",
+                tool: call.name,
+              }),
+            },
+          ],
+        },
+      };
+    }
+  };
+
+  // Agentic streaming loop
+  const stream = async function* () {
+    let previousInteractionId: string | undefined;
+
+    let nextInput: any = message;
+
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      const interactionStream = await ai.interactions.create({
+        model: MODEL,
+
+        ...(round === 0
+          ? {
+              system_instruction: systemPrompt,
+              tools: pipelineTools,
+            }
+          : {
+              previous_interaction_id: previousInteractionId,
+            }),
+
+        input: nextInput,
+        stream: true,
+      });
+
+      let interactionId: string | undefined;
+
+      // Store function calls from the current interaction
+      const functionCalls = new Map<string, any>();
+
+      // Consume streaming events
+      for await (const event of interactionStream) {
+        const e = event as any;
+
+        // Get interaction ID
+        if (e.event_type === "interaction.created") {
+          interactionId = e.interaction.id;
+        }
+
+        // Detect function calls
+        if (e.event_type === "step.start") {
+          const step = e.step;
+
+          if (step.type === "function_call") {
+            functionCalls.set(step.id, {
+              id: step.id,
+              name: step.name,
+              arguments: step.arguments ?? {},
+              argumentsText: "",
+            });
+          }
+        }
+
+        // Accumulate function arguments
+        if (e.event_type === "step.delta") {
+          const delta = e.delta;
+
+          if (delta.type === "arguments_delta") {
+            // Find the active function call
+            const calls = Array.from(functionCalls.values());
+            const activeCall = calls[calls.length - 1];
+
+            if (activeCall) {
+              activeCall.argumentsText += delta.arguments;
+            }
+          }
+        }
+
+        // Yield events to the frontend
+        yield event;
+      }
+
+      // No more function calls. Model has finished responding.
+      if (functionCalls.size === 0) {
+        return;
+      }
+
+      if (!interactionId) {
+        throw new Error("Missing interaction ID");
+      }
+
+      // Prepare function results
+      const calls = Array.from(functionCalls.values());
+
+      const functionResults = await Promise.all(
+        calls.map(async (call) => {
+          if (call.argumentsText) {
+            call.arguments = parseArgs(call.argumentsText);
+          }
+
+          return executeTool(call);
         })
       );
 
-      contents.push({ role: "user", parts: toolResultParts });
-      continue;
+      // Continue the same interaction with tool results
+      previousInteractionId = interactionId;
+      nextInput = functionResults;
+
+      console.log(
+        `Tool round ${round + 1}:`,
+        calls.map((call) => call.name)
+      );
     }
 
-    // ── Final text answer — stream it ────────────────────────────────────
-    if (response.text) {
-      // Re-run as a stream so the controller can pipe deltas to SSE
-      const stream = await ai.models.generateContentStream({
-        model: MODEL,
-        systemInstruction: systemPrompt,
-        contents,
-      });
+    throw new Error(`Maximum tool rounds (${MAX_TOOL_ROUNDS}) exceeded`);
+  };
 
-      return { stream, sources: collectedSources };
-    }
-
-    // Empty response — exit loop
-    break;
-  }
-
-  // Should not reach here with a well-behaved model
-  const emptyStream = (async function* () {})();
   return {
-    stream: emptyStream as AsyncGenerator<import("@google/genai").GenerateContentResponse>,
+    stream: stream(),
     sources: collectedSources,
   };
 };

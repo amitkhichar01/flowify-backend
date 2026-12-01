@@ -1,29 +1,38 @@
-import { FirecrawlClient } from "firecrawl";
-import type { WebSearchResult } from "../../services/firecrawlService.js";
+import { Firecrawl } from "firecrawl";
 
-const client = new FirecrawlClient();
+const firecrawl = new Firecrawl();
 
-/**
- * Search the web for a single query. Returns up to 5 results.
- */
-export const toolWebSearch = async (query: string): Promise<WebSearchResult[]> => {
-  const data = await client.search(query, { limit: 5 });
+export interface WebSearchResult {
+  url: string;
+  title: string;
+  description: string;
+  category?: string;
+  highlights?: string[];
+}
 
-  return (data.web ?? [])
-    .slice(0, 5)
-    .map((r) => ({
-      url: r.url ?? "",
-      title: r.title ?? "",
-      description: r.description ?? "",
-    }))
-    .filter((r) => r.url);
+export const toolWebSearch = async (query: string) => {
+  const result = await firecrawl.search(query, {
+    limit: 10,
+    sources: ["web"],
+  });
+
+  return (result.web ?? []).map((item: any) => ({
+    title: item.title,
+    url: item.url,
+    description: item.description,
+    category: item.category,
+    highlights: item.highlights,
+  }));
 };
 
-/**
- * Scrape and return the main markdown content from a URL.
- */
-export const toolScrapeUrl = async (url: string): Promise<string> => {
-  const result = await client.scrapeUrl(url, { formats: ["markdown"] });
-  const markdown = (result as { markdown?: string }).markdown ?? "";
-  return markdown.slice(0, 8000); // cap at 8k chars to avoid context blowup
+export const toolWebScrap = async (url: string) => {
+  const result = await firecrawl.scrape(url, {
+    formats: ["markdown"],
+  });
+
+  return {
+    url,
+    markdown: result.markdown,
+    metadata: result.metadata,
+  };
 };

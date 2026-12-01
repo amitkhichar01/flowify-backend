@@ -8,9 +8,6 @@ const userSchema = new Schema(
       unique: true,
       index: true,
     },
-    memory: {
-      type: String,
-    },
   },
   { timestamps: true }
 );

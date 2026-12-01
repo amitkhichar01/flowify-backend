@@ -23,7 +23,7 @@ export const resolveUser = async (req: Request, res: Response): Promise<void> =>
 
     res.cookie(COOKIE_NAME, visitorId, {
       httpOnly: true,
-      secure:   env.NODE_ENV === "production",
+      secure:   env.NODE_ENV === "PRODUCTION",
       sameSite: "none",
       maxAge:   COOKIE_MAX_AGE,
     });

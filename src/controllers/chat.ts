@@ -4,7 +4,7 @@ import { chatRequestSchema } from "./chatValidators.js";
 import { runPipeline } from "../ai/pipeline.js";
 import { ChatSessionModel } from "../models/chatSession.js";
 import { ChatModel } from "../models/chat.js";
-import type { WebSearchResult } from "../services/firecrawlService.js";
+import type { WebSearchResult } from "../ai/tools/webSearch.ts";
 
 export const chatStream = async (req: Request, res: Response): Promise<void> => {
   const parsed = chatRequestSchema.safeParse({ body: req.body });
@@ -43,13 +43,10 @@ export const chatStream = async (req: Request, res: Response): Promise<void> => 
       send("session", { sessionId, title: session.title });
     }
 
-    const userObjectId = new mongoose.Types.ObjectId(userId);
-    const sessionObjectId = new mongoose.Types.ObjectId(sessionId);
-
     // ── 2. Save user message ─────────────────────────────────────────────────
     await ChatModel.create({
-      sessionId: sessionObjectId,
-      userId: userObjectId,
+      sessionId,
+      userId,
       role: "user",
       content: message,
     });
@@ -58,10 +55,10 @@ export const chatStream = async (req: Request, res: Response): Promise<void> => 
     const allSources: WebSearchResult[] = [];
 
     const { stream, sources } = await runPipeline(message, userId, {
-      onToolCall: (name) => {
+      onToolCall: (name: string) => {
         send("tool", { name });
       },
-      onSources: (results) => {
+      onSources: (results: WebSearchResult[]) => {
         allSources.push(...results);
         send("sources", { sources: results });
       },
@@ -74,17 +71,18 @@ export const chatStream = async (req: Request, res: Response): Promise<void> => 
 
     // ── 4. Stream final LLM response to client ───────────────────────────────
     let accumulated = "";
-    for await (const chunk of stream) {
-      if (chunk.text) {
-        accumulated += chunk.text;
-        send("delta", { text: chunk.text });
+    for await (const event of stream) {
+      if (  event.event_type === "step.delta" &&
+    event.delta.type === "text") {
+        accumulated +=  event.delta.text;
+        send("delta", { text:  event.delta.text });
       }
     }
 
     // ── 5. Save assistant message ────────────────────────────────────────────
     await ChatModel.create({
-      sessionId: sessionObjectId,
-      userId: userObjectId,
+      sessionId,
+      userId,
       role: "assistant",
       content: accumulated,
       metadata: { sources: allSources },
